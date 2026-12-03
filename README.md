@@ -57,7 +57,7 @@ flowchart LR
     Tests[Node test runner<br/>Supertest] --> API
 ```
 
-During development, Vite proxies requests beginning with `/api` to the API on port `4200`. The API creates or opens a local SQLite database; by default it is `server/convoy.sqlite` when started from the `server` package directory.
+During development, Vite proxies requests beginning with `/api` to the API on port `4200`. The API opens an existing `convoy.sqlite` in its working directory if present, then checks `server/convoy.sqlite`; otherwise it creates `server/convoy.sqlite`. Set `DB_PATH` to choose an explicit persistent location.
 
 ## User roles and permissions
 
@@ -69,7 +69,7 @@ All API routes except `POST /api/auth/login` require a valid bearer token. The A
 | **Mechanic** | View trips; view, create, and complete service jobs; view vehicle, alert, fuel, summary, and dashboard data. |
 | **Driver** | View own trip records; create trips; view fuel entries related to their trips and record related fuel; view vehicle, alert, summary, and dashboard data. |
 
-The backend is the authority for access control. The current frontend presents the same navigation to each signed-in role and relies on the API to accept or reject operations.
+The backend is the authority for access control. The frontend hides pages and actions unavailable to the signed-in role, while the API independently enforces each permission.
 
 ## Database schema and relationships
 
@@ -146,6 +146,8 @@ Each trip, service job, and fuel record belongs to a vehicle. Trips also referen
 
 Base URL: `http://localhost:4200/api` (the web app uses the Vite proxy). Requests and responses use JSON. Send `Authorization: Bearer <token>` after login, except for the login request. Most errors use `{ "error": "message" }`.
 
+`GET /health` is a public process and SQLite health check and returns `{ "status": "ok" }` when the database is reachable.
+
 ### Authentication and shared reads
 
 | Method | Endpoint | Access | Description |
@@ -174,18 +176,22 @@ Base URL: `http://localhost:4200/api` (the web app uses the Vite proxy). Request
 
 Typical status codes include `201` for created records, `400` for invalid input, `401` for missing or invalid authentication, `403` for insufficient role access, `404` for missing records, and `409` for conflicts such as duplicate registrations or unavailable vehicles.
 
-**Trip form limitation:** the API requires both `startOdo` and `endOdo`, but the current web form only collects `startOdo`. As a result, creating a trip from the current UI can fail validation until the form is updated to collect the end reading. The REST endpoint accepts the full payload shown above.
+Trips include both start and end odometer readings. The API returns route names, driver username, and completion status in the shape consumed by the web client.
 
 ## Project folder structure
 
 ```text
 convoy/
+├── .env.example              # Environment variable template (no secrets)
+├── Dockerfile                # Production frontend and API image
+├── docker-compose.yml        # Persistent SQLite volume deployment
 ├── docs/
 │   └── CONTRACT.md          # API contract notes
 ├── server/
 │   ├── app.js                # Express routes, authentication, role checks
 │   ├── db.js                 # SQLite schema and database setup
 │   ├── index.js              # API server entry point
+│   ├── create-user.js        # Safe account provisioning command
 │   ├── seed.js               # Fictional demo accounts and fleet data
 │   ├── package.json
 │   └── test/
@@ -231,7 +237,7 @@ npm --prefix web install
    npm --prefix web install
    ```
 
-3. Create the local fictional database. This command clears existing rows in its configured database before inserting sample data:
+3. To try the fictional demo, seed an empty database. The seed command refuses to run if users or vehicles already exist, and never deletes existing records:
 
    ```bash
    npm --prefix server run seed
@@ -297,14 +303,51 @@ npm --prefix server test
 
 The suite uses Node's built-in test runner, Supertest, and an in-memory SQLite database. It covers login and authentication failures, role boundaries, vehicle creation, trip constraints, service job completion, audit entries, fuel, summaries, alerts, and dashboard counts. The frontend package currently defines a production build script but no separate frontend test script.
 
+## Production deployment with Docker
+
+The included Docker setup builds the Vite client and serves it from the Express process. SQLite lives in a named persistent volume at `/data/convoy.sqlite`; container restarts preserve the database. Use a host or platform that supports persistent Docker volumes and backups.
+
+1. Install Docker with Compose support and clone the repository.
+2. Create deployment settings and put a strong random secret in `.env`:
+
+   ```bash
+   cp .env.example .env
+   sed -i '' "s/^JWT_SECRET=.*/JWT_SECRET=$(openssl rand -hex 32)/" .env
+   ```
+
+   Keep `.env` private.
+3. Build and start the service:
+
+   ```bash
+   docker compose up --build -d
+   ```
+
+4. Create an initial officer account. This runs against the persistent volume and never resets it:
+
+   ```bash
+   read -r -p 'Officer username: ' CONVOY_USERNAME
+   read -r -s -p 'Password (12+ characters): ' CONVOY_PASSWORD
+   printf '\n'
+   export USERNAME="$CONVOY_USERNAME" USER_PASSWORD="$CONVOY_PASSWORD" USER_ROLE=officer
+   docker compose run --rm -e USERNAME -e USER_PASSWORD -e USER_ROLE convoy node server/create-user.js
+   unset USERNAME USER_PASSWORD USER_ROLE CONVOY_USERNAME CONVOY_PASSWORD
+   ```
+
+   Repeat with the required role for mechanic and driver accounts. Do not run the fictional demo seed in production.
+5. Open `http://localhost:4200` and check `http://localhost:4200/api/health`.
+6. Back up the named volume regularly. Retain the JWT secret across restarts, since changing it invalidates every active token.
+
+For a cloud deployment, run the same container with a persistent disk mounted at `/data`, set `JWT_SECRET` and `PORT` as platform environment variables, and expose the configured port. Keep the SQLite file on persistent storage attached to one application instance; SQLite is not suitable for a shared network filesystem or concurrent multi-instance writes. Restore a verified backup to `/data/convoy.sqlite` before startup when migrating existing records.
+
 ## Security considerations
 
 - Passwords for seeded users are stored as bcrypt hashes. The sample password itself is intentionally public and is only suitable for local demos.
-- Login issues JWT bearer tokens that expire after 12 hours. The API can read `JWT_SECRET` from the environment; always set a strong private value outside local development.
+- Login issues JWT bearer tokens that expire after 12 hours. The API refuses to start without a `JWT_SECRET` at least 32 characters long; use a cryptographically random private value.
 - All API routes other than login require authentication. Role checks protect officer and mechanic operations.
 - The audit table is append-only at the SQLite level through update and delete triggers. This is an application safeguard, not a tamper-proof external audit service.
 - Keep `.env` files, production secrets, and real fleet or driver data out of version control. Use access controls and backups appropriate to any real deployment.
-- The development server and seeded accounts are intended for local evaluation, not direct production use.
+- The demo seed accounts are public and intended only for local evaluation. Create real accounts with `npm --prefix server run create-user` after setting `USERNAME`, `USER_PASSWORD`, and `USER_ROLE` in the environment.
+- JWTs are bearer tokens held in tab session storage and expire after 12 hours; use HTTPS in production. Login attempts are rate-limited per process and IP.
 
 ## Future enhancements
 

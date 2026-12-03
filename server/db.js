@@ -1,10 +1,17 @@
 'use strict';
 
 const { DatabaseSync } = require('node:sqlite');
+const fs = require('node:fs');
+const path = require('node:path');
 
-function createDatabase(dbPath = process.env.DB_PATH || './convoy.sqlite') {
+function createDatabase(dbPath = process.env.DB_PATH || path.join(__dirname, 'convoy.sqlite')) {
+  if (dbPath !== ':memory:') {
+    dbPath = path.resolve(dbPath);
+    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+  }
   const db = new DatabaseSync(dbPath);
   db.exec('PRAGMA foreign_keys = ON;');
+  db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
   db.exec(`
     CREATE TABLE IF NOT EXISTS users (
       id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE, passwordHash TEXT NOT NULL,

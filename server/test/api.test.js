@@ -4,11 +4,15 @@ const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const request = require('supertest');
 const bcrypt = require('bcryptjs');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
 const { createApp } = require('../app');
 const { createDatabase } = require('../db');
 
 let app, db, tokens, vehicleId;
-const secret = 'test-secret';
+const secret = 'test-secret-that-is-at-least-thirty-two-characters-long';
 
 before(() => {
   db = createDatabase(':memory:');
@@ -30,6 +34,9 @@ async function login(username = 'driver1', password = 'pass1234') {
 const auth = (name) => ({ Authorization: `Bearer ${tokens[name]}` });
 
 test('login, /me, and authentication failures', async () => {
+  const health = await request(app).get('/api/health');
+  assert.equal(health.status,200);
+  assert.deepEqual(health.body,{status:'ok'});
   const denied = await login('driver1','wrong');
   assert.equal(denied.status,401);
   assert.equal(denied.body.error,'Invalid username or password');
@@ -68,9 +75,50 @@ test('trip constraints return 400 for backwards odometer and 409 for an unavaila
   assert.match(res.body.error,/backwards/);
   res = await request(app).post('/api/trips').set(auth('driver1')).send({vehicleId,from:'A',to:'B',startOdo:1000,endOdo:1200,date:'2026-11-30'});
   assert.equal(res.status,201);
+  const trips = await request(app).get('/api/trips').set(auth('driver1'));
+  assert.equal(trips.body[0].from,'A');
+  assert.equal(trips.body[0].to,'B');
+  assert.equal(trips.body[0].driver,'driver1');
+  assert.equal(trips.body[0].status,'Completed');
   const otherVehicle = Number(db.prepare("INSERT INTO vehicles(regNo,type,make,odometer,status) VALUES('TST-2','Truck','Test',500,'in_service')").run().lastInsertRowid);
   res = await request(app).post('/api/trips').set(auth('driver2')).send({vehicleId:otherVehicle,from:'A',to:'B',startOdo:500,endOdo:600,date:'2026-11-30'});
   assert.equal(res.status,409);
+});
+
+test('health and unknown API responses do not require a session but protected resources do', async () => {
+  const unknown = await request(app).get('/api/not-a-route');
+  assert.equal(unknown.status,404);
+  assert.deepEqual(unknown.body,{error:'API endpoint not found'});
+  const protectedRead = await request(app).get('/api/vehicles');
+  assert.equal(protectedRead.status,401);
+});
+
+test('service completion keeps a vehicle in service while another job remains open', async () => {
+  const another = Number(db.prepare("INSERT INTO vehicles(regNo,type,make,odometer,status) VALUES('TST-4','Van','Test',300,'available')").run().lastInsertRowid);
+  const first = await request(app).post('/api/service-jobs').set(auth('mech1')).send({vehicleId:another,kind:'Inspection'});
+  const second = await request(app).post('/api/service-jobs').set(auth('mech1')).send({vehicleId:another,kind:'Repair'});
+  assert.equal(first.status,201); assert.equal(second.status,201);
+  await request(app).post(`/api/service-jobs/${first.body.id}/complete`).set(auth('mech1')).send({cost:25});
+  assert.equal(db.prepare('SELECT status FROM vehicles WHERE id=?').get(another).status,'in_service');
+  await request(app).post(`/api/service-jobs/${second.body.id}/complete`).set(auth('mech1')).send({cost:50});
+  assert.equal(db.prepare('SELECT status FROM vehicles WHERE id=?').get(another).status,'available');
+});
+
+test('seed refuses to overwrite a populated database', () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'convoy-seed-'));
+  const file = path.join(directory, 'records.sqlite');
+  const existingDb = createDatabase(file);
+  existingDb.prepare("INSERT INTO users(username,passwordHash,role) VALUES('kept-user','hash','officer')").run();
+  existingDb.close();
+  const result = spawnSync(process.execPath, [path.join(__dirname, '..', 'seed.js')], { env: { ...process.env, DB_PATH: file }, encoding: 'utf8' });
+  const verifyDb = createDatabase(file);
+  try {
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /database already contains records/);
+    assert.equal(verifyDb.prepare('SELECT username FROM users').get().username, 'kept-user');
+  } finally {
+    verifyDb.close(); fs.rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 test('mechanic completes job, checks invalid cost, and mutations appear in audit', async () => {

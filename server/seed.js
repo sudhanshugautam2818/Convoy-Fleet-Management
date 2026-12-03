@@ -1,8 +1,13 @@
 'use strict';
 const bcrypt = require('bcryptjs');
 const { createDatabase } = require('./db');
-const db = createDatabase(process.env.DB_PATH || './convoy.sqlite');
-db.exec('DELETE FROM audit; DELETE FROM fuel; DELETE FROM service_jobs; DELETE FROM trips; DELETE FROM vehicles; DELETE FROM users;');
+const db = createDatabase();
+const existing = db.prepare('SELECT (SELECT COUNT(*) FROM users) + (SELECT COUNT(*) FROM vehicles) AS count').get().count;
+if (existing > 0) {
+  db.close();
+  console.error('Seed stopped: this database already contains records. Choose an empty DB_PATH for demo data; existing data was not changed.');
+  process.exitCode = 1;
+} else {
 const hash = bcrypt.hashSync('pass1234', 10);
 const addUser = db.prepare('INSERT INTO users(username,passwordHash,role) VALUES(?,?,?)');
 const users = {};
@@ -29,3 +34,4 @@ addJob.run(vehicleIds[5],'Brake inspection','Inspect brake pads','open',null,'20
 db.prepare("UPDATE vehicles SET status='in_service' WHERE id=?").run(vehicleIds[5]);
 console.log(`Seeded ${Object.keys(users).length} users and ${vehicleIds.length} vehicles.`);
 db.close();
+}

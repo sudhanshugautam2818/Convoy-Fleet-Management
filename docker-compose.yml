@@ -1,0 +1,15 @@
+services:
+  convoy:
+    build: .
+    ports:
+      - "${PORT:-4200}:4200"
+    environment:
+      PORT: 4200
+      DB_PATH: /data/convoy.sqlite
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env}
+    volumes:
+      - convoy-data:/data
+    restart: unless-stopped
+
+volumes:
+  convoy-data:
